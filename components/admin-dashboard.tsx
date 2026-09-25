@@ -2,6 +2,8 @@
 
 import { useMemo, useRef, useState } from "react";
 
+import { readAdminResponse, uploadArtworkImage } from "@/lib/admin-upload-client";
+import { IMAGE_ACCEPT } from "@/lib/image-upload-policy";
 import { getAdminPreviewUrl } from "@/lib/storage-image";
 import type { ArtworkRow, Dictionary } from "@/lib/types";
 
@@ -24,6 +26,8 @@ const COMMON_MEDIA = ["Painting", "Ceramics", "Drawing", "Mixed Media"];
 
 export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
   const formRef = useRef<HTMLFormElement | null>(null);
+  const busyRef = useRef(false);
+  const pendingUpload = useRef<{ key: string; receipt: string } | null>(null);
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
@@ -60,83 +64,68 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
   );
 
   async function handleSubmit(formData: FormData) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setError("");
-    setStatusMessage("");
+    setStatusMessage(t.saving);
     setIsSubmitting(true);
-
-    const endpoint = editingArtwork
-      ? `/api/admin/artworks/${editingArtwork.id}`
-      : "/api/admin/artworks";
-
-    const method = editingArtwork ? "PATCH" : "POST";
-
-    const response = await fetch(endpoint, {
-      method,
-      body: formData,
-    });
-
-    const payload = (await response.json()) as {
-      artwork?: ArtworkRow;
-      error?: string;
-    };
-
-    if (!response.ok) {
-      setError(payload.error ?? t.saveError);
-      setIsSubmitting(false);
-      return;
-    }
-
-    if (!payload.artwork) {
-      setError(t.saveError);
-      setIsSubmitting(false);
-      return;
-    }
-
-    const savedArtwork = payload.artwork;
-
-    setArtworkItems((currentItems) => {
-      if (editingArtwork) {
-        return currentItems.map((artwork) =>
-          artwork.id === savedArtwork.id ? savedArtwork : artwork,
-        );
+    try {
+      const file = formData.get("image");
+      formData.delete("image");
+      if (file instanceof File && file.size > 0) {
+        const key = JSON.stringify([editingArtwork?.id, file.name, file.size, file.lastModified]);
+        if (pendingUpload.current?.key !== key) {
+          setStatusMessage(t.uploading);
+          pendingUpload.current = { key, receipt: await uploadArtworkImage(file, editingArtwork?.id, t) };
+        }
+        formData.set("uploadReceipt", pendingUpload.current.receipt);
+      } else if (!editingArtwork) {
+        throw new Error(t.imageRequired);
       }
-
-      return [savedArtwork, ...currentItems];
-    });
-
-    setEditingArtworkId(null);
-    setStatusMessage(editingArtwork ? t.updatedMessage : t.createdMessage);
-    formRef.current?.reset();
-    setIsSubmitting(false);
+      setStatusMessage(t.saving);
+      const endpoint = editingArtwork ? `/api/admin/artworks/${editingArtwork.id}` : "/api/admin/artworks";
+      const response = await fetch(endpoint, { method: editingArtwork ? "PATCH" : "POST", body: formData });
+      const payload = await readAdminResponse<{ artwork?: ArtworkRow }>(response, t.saveError, t);
+      if (!payload.artwork) throw new Error(t.saveError);
+      const savedArtwork = payload.artwork;
+      setArtworkItems((items) => editingArtwork
+        ? items.map((artwork) => artwork.id === savedArtwork.id ? savedArtwork : artwork)
+        : [savedArtwork, ...items.filter((artwork) => artwork.id !== savedArtwork.id)]);
+      pendingUpload.current = null;
+      setEditingArtworkId(null);
+      setStatusMessage(editingArtwork ? t.updatedMessage : t.createdMessage);
+      formRef.current?.reset();
+    } catch (error) {
+      setStatusMessage("");
+      setError(error instanceof TypeError ? t.networkError : error instanceof Error ? error.message : t.saveError);
+    } finally {
+      busyRef.current = false;
+      setIsSubmitting(false);
+    }
   }
 
   async function handleDelete(artwork: ArtworkRow) {
-    if (!window.confirm(t.deleteConfirm)) {
-      return;
-    }
-
+    if (busyRef.current || !window.confirm(t.deleteConfirm)) return;
+    busyRef.current = true;
+    setIsSubmitting(true);
     setError("");
     setStatusMessage("");
 
-    const response = await fetch(`/api/admin/artworks/${artwork.id}`, {
-      method: "DELETE",
-    });
-
-    const payload = (await response.json()) as { error?: string };
-
-    if (!response.ok) {
-      setError(payload.error ?? t.deleteError);
-      return;
+    try {
+      const response = await fetch(`/api/admin/artworks/${artwork.id}`, { method: "DELETE" });
+      await readAdminResponse(response, t.deleteError, t);
+      if (editingArtworkId === artwork.id) {
+        setEditingArtworkId(null);
+        pendingUpload.current = null;
+      }
+      setArtworkItems((items) => items.filter((item) => item.id !== artwork.id));
+      setStatusMessage(t.deletedMessage);
+    } catch (error) {
+      setError(error instanceof TypeError ? t.networkError : error instanceof Error ? error.message : t.deleteError);
+    } finally {
+      busyRef.current = false;
+      setIsSubmitting(false);
     }
-
-    if (editingArtworkId === artwork.id) {
-      setEditingArtworkId(null);
-    }
-
-    setArtworkItems((currentItems) =>
-      currentItems.filter((currentArtwork) => currentArtwork.id !== artwork.id),
-    );
-    setStatusMessage(t.deletedMessage);
   }
 
   return (
@@ -151,13 +140,13 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
         </p>
 
         {statusMessage ? (
-          <p className="mt-4 border border-[var(--border-color)] px-4 py-3 text-sm text-[var(--text-color)]">
+          <p role="status" className="mt-4 border border-[var(--border-color)] px-4 py-3 text-sm text-[var(--text-color)]">
             {statusMessage}
           </p>
         ) : null}
 
         {error ? (
-          <p className="mt-4 border border-[var(--border-color)] px-4 py-3 text-sm text-[var(--error-color)]">
+          <p role="alert" className="mt-4 border border-[var(--border-color)] px-4 py-3 text-sm text-[var(--error-color)]">
             {error}
           </p>
         ) : null}
@@ -166,7 +155,9 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
           defaultValues={formDefaults}
           formRef={formRef}
           isSubmitting={isSubmitting}
+          onImageChange={() => { pendingUpload.current = null; }}
           onCancelEdit={() => {
+            pendingUpload.current = null;
             setEditingArtworkId(null);
             setError("");
             setStatusMessage("");
@@ -192,7 +183,13 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
               <div className="mb-3 flex items-center justify-end gap-2">
                 <button
                   className="icon-button"
-                  onClick={() => setEditingArtworkId(artwork.id)}
+                  disabled={isSubmitting}
+                  onClick={() => {
+                    pendingUpload.current = null;
+                    setError("");
+                    setStatusMessage("");
+                    setEditingArtworkId(artwork.id);
+                  }}
                   title={t.edit}
                   type="button"
                 >
@@ -200,6 +197,7 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
                 </button>
                 <button
                   className="icon-button"
+                  disabled={isSubmitting}
                   onClick={() => void handleDelete(artwork)}
                   title={t.delete}
                   type="button"
@@ -214,10 +212,7 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
                   className="h-auto max-h-64 w-full object-contain"
                   decoding="async"
                   loading="lazy"
-                  src={getAdminPreviewUrl(artwork.image_url, {
-                    width: 320,
-                    height: 320,
-                  })}
+                  src={getAdminPreviewUrl(artwork.image_url)}
                 />
               </div>
 
@@ -240,6 +235,7 @@ type ArtworkEditorFormProps = {
   formRef: React.RefObject<HTMLFormElement | null>;
   isSubmitting: boolean;
   onCancelEdit: () => void;
+  onImageChange: () => void;
   onSubmit: (formData: FormData) => Promise<void>;
   showCancel: boolean;
   t: Dictionary;
@@ -250,137 +246,146 @@ function ArtworkEditorForm({
   formRef,
   isSubmitting,
   onCancelEdit,
+  onImageChange,
   onSubmit,
   showCancel,
   t,
 }: ArtworkEditorFormProps) {
   return (
     <form
-      action={async (formData) => {
-        await onSubmit(formData);
+      onSubmit={(event) => {
+        event.preventDefault();
+        void onSubmit(new FormData(event.currentTarget));
       }}
       className="mt-6 space-y-5"
       key={defaultValues.id ?? "new-artwork"}
       ref={formRef}
     >
-      <div className="space-y-2">
-        <label className="ui-label" htmlFor="image">
-          {t.image}
-        </label>
-        <input
-          className="ui-file-input"
-          id="image"
-          name="image"
-          type="file"
-          accept="image/*"
-        />
-        {defaultValues.currentImageUrl ? (
-          <div className="art-plate mt-4 max-w-xs">
-            <img
-              alt={defaultValues.title}
-              className="h-auto max-h-64 w-full object-contain"
-              decoding="async"
-              loading="lazy"
-              src={getAdminPreviewUrl(defaultValues.currentImageUrl, {
-                width: 320,
-                height: 320,
-              })}
+      <fieldset disabled={isSubmitting} className="space-y-5">
+        <div className="space-y-2">
+          <label className="ui-label" htmlFor="image">
+            {t.image}
+          </label>
+          <input
+            className="ui-file-input"
+            id="image"
+            name="image"
+            type="file"
+            accept={IMAGE_ACCEPT}
+            required={!showCancel}
+            onChange={onImageChange}
+          />
+          {defaultValues.currentImageUrl ? (
+            <div className="art-plate mt-4 max-w-xs">
+              <img
+                alt={defaultValues.title}
+                className="h-auto max-h-64 w-full object-contain"
+                decoding="async"
+                loading="lazy"
+                src={getAdminPreviewUrl(defaultValues.currentImageUrl)}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2 sm:gap-5">
+          <div className="space-y-2">
+            <label className="ui-label" htmlFor="title">
+              {t.title}
+            </label>
+            <input
+              className="ui-input"
+              defaultValue={defaultValues.title}
+              id="title"
+              name="title"
+              maxLength={300}
+              required
+              type="text"
             />
           </div>
-        ) : null}
-      </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 sm:gap-5">
-        <div className="space-y-2">
-          <label className="ui-label" htmlFor="title">
-            {t.title}
-          </label>
-          <input
-            className="ui-input"
-            defaultValue={defaultValues.title}
-            id="title"
-            name="title"
-            required
-            type="text"
-          />
+          <div className="space-y-2">
+            <label className="ui-label" htmlFor="year">
+              {t.year}
+            </label>
+            <input
+              className="ui-input"
+              defaultValue={defaultValues.year}
+              id="year"
+              name="year"
+              min={1}
+              max={9999}
+              required
+              type="number"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <label className="ui-label" htmlFor="medium">
+              {t.medium}
+            </label>
+            <input
+              className="ui-input"
+              defaultValue={defaultValues.medium}
+              id="medium"
+              list="medium-options"
+              name="medium"
+              maxLength={100}
+              required
+              type="text"
+            />
+            <datalist id="medium-options">
+              {COMMON_MEDIA.map((medium) => (
+                <option key={medium} value={medium} />
+              ))}
+            </datalist>
+          </div>
+
+          <div className="space-y-2">
+            <label className="ui-label" htmlFor="dimensions">
+              {t.dimensions}
+            </label>
+            <input
+              className="ui-input"
+              defaultValue={defaultValues.dimensions}
+              id="dimensions"
+              name="dimensions"
+              maxLength={100}
+              type="text"
+            />
+          </div>
         </div>
 
         <div className="space-y-2">
-          <label className="ui-label" htmlFor="year">
-            {t.year}
+          <label className="ui-label" htmlFor="description">
+            {t.description}
           </label>
-          <input
-            className="ui-input"
-            defaultValue={defaultValues.year}
-            id="year"
-            name="year"
-            required
-            type="number"
+          <textarea
+            className="ui-textarea"
+            defaultValue={defaultValues.description}
+            id="description"
+            name="description"
+            maxLength={10000}
+            rows={6}
           />
         </div>
 
-        <div className="space-y-2">
-          <label className="ui-label" htmlFor="medium">
-            {t.medium}
-          </label>
-          <input
-            className="ui-input"
-            defaultValue={defaultValues.medium}
-            id="medium"
-            list="medium-options"
-            name="medium"
-            required
-            type="text"
-          />
-          <datalist id="medium-options">
-            {COMMON_MEDIA.map((medium) => (
-              <option key={medium} value={medium} />
-            ))}
-          </datalist>
-        </div>
-
-        <div className="space-y-2">
-          <label className="ui-label" htmlFor="dimensions">
-            {t.dimensions}
-          </label>
-          <input
-            className="ui-input"
-            defaultValue={defaultValues.dimensions}
-            id="dimensions"
-            name="dimensions"
-            type="text"
-          />
-        </div>
-      </div>
-
-      <div className="space-y-2">
-        <label className="ui-label" htmlFor="description">
-          {t.description}
-        </label>
-        <textarea
-          className="ui-textarea"
-          defaultValue={defaultValues.description}
-          id="description"
-          name="description"
-          rows={6}
-        />
-      </div>
-
-      <div className="flex flex-wrap gap-3">
-        <button className="ui-button" disabled={isSubmitting} type="submit">
-          {showCancel ? t.saveChanges : t.addArtwork}
-        </button>
-
-        {showCancel ? (
-          <button
-            className="ui-button ui-button-muted"
-            onClick={onCancelEdit}
-            type="button"
-          >
-            {t.cancel}
+        <div className="flex flex-wrap gap-3">
+          <button className="ui-button" disabled={isSubmitting} type="submit">
+            {isSubmitting ? t.saving : showCancel ? t.saveChanges : t.addArtwork}
           </button>
-        ) : null}
-      </div>
+
+          {showCancel ? (
+            <button
+              className="ui-button ui-button-muted"
+              onClick={onCancelEdit}
+              type="button"
+            >
+              {t.cancel}
+            </button>
+          ) : null}
+        </div>
+      </fieldset>
     </form>
   );
 }

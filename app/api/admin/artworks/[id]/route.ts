@@ -18,9 +18,8 @@ export async function PATCH(request: Request, context: RouteContext) {
   }
 
   const { id } = await context.params;
-  const formData = await request.formData();
-
   try {
+    const formData = await request.formData();
     const artwork = await updateArtwork(id, formData);
 
     revalidatePath("/");

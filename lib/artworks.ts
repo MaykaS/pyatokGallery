@@ -3,7 +3,7 @@ import type { PostgrestError } from "@supabase/supabase-js";
 import { getSupabaseServerClient } from "@/lib/supabase";
 import type { ArtworkInsert, ArtworkRow, ArtworkUpdate } from "@/lib/types";
 
-const STORAGE_BUCKET = "artwork-images";
+import { STORAGE_BUCKET, getUploadPublicUrl, readUploadReceipt, verifyUploadedImage } from "@/lib/artwork-upload";
 
 export async function getAllArtworks() {
   const supabase = getSupabaseServerClient();
@@ -38,16 +38,18 @@ export async function getArtworkById(id: string) {
 
 export async function createArtwork(formData: FormData) {
   const artworkInput = parseArtworkFormData(formData);
-  const image = formData.get("image");
-
-  if (!(image instanceof File) || image.size === 0) {
-    throw new Error("Please choose an image before saving a new artwork.");
+  const receipt = readUploadReceipt(String(formData.get("uploadReceipt") ?? ""));
+  // A retry after a lost response must not create a duplicate artwork.
+  const existing = await getArtworkById(receipt.artworkId);
+  if (existing) {
+    if (existing.image_url !== getUploadPublicUrl(receipt.path)) throw new Error("Upload already used.");
+    return existing;
   }
-
-  const publicUrl = await uploadImageFile(image);
+  const publicUrl = await verifyUploadedImage(receipt);
   const supabase = getSupabaseServerClient();
 
-  const insertPayload: ArtworkInsert = {
+  const insertPayload: ArtworkInsert & { id: string } = {
+    id: receipt.artworkId,
     ...artworkInput,
     image_url: publicUrl,
   };
@@ -59,7 +61,12 @@ export async function createArtwork(formData: FormData) {
     .single();
 
   if (error) {
-    await deleteStorageFile(publicUrl);
+    // Keep the uploaded file available for retry if the database write fails.
+    // A simultaneous retry may already have saved this same receipt.
+    if (error.code === "23505") {
+      const saved = await getArtworkById(receipt.artworkId);
+      if (saved?.image_url === publicUrl) return saved;
+    }
     throw buildSupabaseError("Unable to save the artwork row.", error);
   }
 
@@ -74,12 +81,10 @@ export async function updateArtwork(id: string, formData: FormData) {
   }
 
   const artworkInput = parseArtworkFormData(formData);
-  const image = formData.get("image");
-  let nextImageUrl = existingArtwork.image_url;
-
-  if (image instanceof File && image.size > 0) {
-    nextImageUrl = await uploadImageFile(image);
-  }
+  const token = String(formData.get("uploadReceipt") ?? "");
+  const nextImageUrl = token
+    ? await verifyUploadedImage(readUploadReceipt(token, id))
+    : existingArtwork.image_url;
 
   const supabase = getSupabaseServerClient();
   const updatePayload: ArtworkUpdate = {
@@ -95,10 +100,6 @@ export async function updateArtwork(id: string, formData: FormData) {
     .single();
 
   if (error) {
-    if (nextImageUrl !== existingArtwork.image_url) {
-      await deleteStorageFile(nextImageUrl);
-    }
-
     throw buildSupabaseError("Unable to update the artwork row.", error);
   }
 
@@ -113,7 +114,8 @@ export async function deleteArtworkById(id: string) {
   const existingArtwork = await getArtworkById(id);
 
   if (!existingArtwork) {
-    throw new Error("Artwork not found.");
+    // Retrying a delete after a lost response is already a success.
+    return;
   }
 
   const supabase = getSupabaseServerClient();
@@ -127,6 +129,10 @@ export async function deleteArtworkById(id: string) {
 }
 
 function parseArtworkFormData(formData: FormData) {
+  const image = formData.get("image");
+  if (image instanceof File && image.size > 0) {
+    throw new Error("Please refresh this page to use the new image uploader.");
+  }
   const title = String(formData.get("title") ?? "").trim();
   const description = String(formData.get("description") ?? "").trim();
   const medium = String(formData.get("medium") ?? "").trim();
@@ -137,10 +143,13 @@ function parseArtworkFormData(formData: FormData) {
     throw new Error("Please fill in title, medium, and year.");
   }
 
+  if (title.length > 300 || medium.length > 100 || dimensions.length > 100 || description.length > 10000) {
+    throw new Error("Artwork details are too long.");
+  }
   const year = Number(yearValue);
 
-  if (!Number.isInteger(year)) {
-    throw new Error("Year must be a whole number.");
+  if (!Number.isInteger(year) || year < 1 || year > 9999) {
+    throw new Error("Year must be a whole number between 1 and 9999.");
   }
 
   return {
@@ -152,34 +161,6 @@ function parseArtworkFormData(formData: FormData) {
   };
 }
 
-async function uploadImageFile(file: File) {
-  const supabase = getSupabaseServerClient();
-
-  // The storage path is generated on the server so the browser never needs direct
-  // upload credentials or bucket logic. That keeps the admin UI simple and keeps
-  // the storage naming rules in one place.
-  const storagePath = `${Date.now()}-${sanitizeFileName(file.name)}`;
-  const fileBuffer = Buffer.from(await file.arrayBuffer());
-
-  const { error } = await supabase.storage
-    .from(STORAGE_BUCKET)
-    .upload(storagePath, fileBuffer, {
-      cacheControl: "3600",
-      contentType: file.type || "application/octet-stream",
-      upsert: false,
-    });
-
-  if (error) {
-    throw buildSupabaseError("Unable to upload image.", error);
-  }
-
-  const {
-    data: { publicUrl },
-  } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath);
-
-  return publicUrl;
-}
-
 async function deleteStorageFile(publicUrl: string) {
   const storagePath = getStoragePathFromPublicUrl(publicUrl);
 
@@ -187,11 +168,12 @@ async function deleteStorageFile(publicUrl: string) {
     return;
   }
 
-  const supabase = getSupabaseServerClient();
-  const { error } = await supabase.storage.from(STORAGE_BUCKET).remove([storagePath]);
-
-  if (error) {
-    throw buildSupabaseError("Unable to remove image from storage.", error);
+  // The database change has already committed. Cleanup must not report it as failed.
+  try {
+    const { error } = await getSupabaseServerClient().storage.from(STORAGE_BUCKET).remove([storagePath]);
+    if (error) console.error("Artwork storage cleanup failed:", storagePath, error.message);
+  } catch (error) {
+    console.error("Artwork storage cleanup failed:", storagePath, error);
   }
 }
 
@@ -204,10 +186,6 @@ function getStoragePathFromPublicUrl(publicUrl: string) {
   }
 
   return publicUrl.slice(markerIndex + marker.length);
-}
-
-function sanitizeFileName(fileName: string) {
-  return fileName.replace(/[^a-zA-Z0-9._-]/g, "-");
 }
 
 function buildSupabaseError(message: string, error: PostgrestError | Error) {

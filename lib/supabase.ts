@@ -13,7 +13,7 @@ function getEnvVariable(name: "NEXT_PUBLIC_SUPABASE_URL" | "NEXT_PUBLIC_SUPABASE
 export function getSupabaseServerClient() {
   return createClient(
     getEnvVariable("NEXT_PUBLIC_SUPABASE_URL"),
-    getEnvVariable("NEXT_PUBLIC_SUPABASE_ANON_KEY"),
+    process.env.SUPABASE_SERVICE_ROLE_KEY || getEnvVariable("NEXT_PUBLIC_SUPABASE_ANON_KEY"),
     {
       auth: {
         persistSession: false,

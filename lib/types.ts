@@ -56,6 +56,16 @@ export type Dictionary = {
   password: string;
   saveChanges: string;
   saveError: string;
+  saving: string;
+  uploading: string;
+  imageRequired: string;
+  imageTooLarge: string;
+  imageFormatError: string;
+  imageInvalid: string;
+  imageUploadError: string;
+  storageSizeError: string;
+  sessionExpired: string;
+  networkError: string;
   sortLabel: string;
   sortNewest: string;
   sortOldest: string;

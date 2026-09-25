@@ -69,8 +69,9 @@ export default async function HomePage({ searchParams }: HomePageProps) {
           ))}
         </div>
 
-        <form action="/" className="w-full sm:w-auto">
+        <form action="/" className="flex w-full gap-2 sm:w-auto">
           <input name="medium" type="hidden" value={mediumFilter} />
+          <label className="sr-only" htmlFor="sort">{dictionary.sortLabel}</label>
           <select
             className="ui-input min-h-[30px] w-full min-w-0 px-2 py-1 text-[12px] sm:w-auto"
             defaultValue={sortOrder}
@@ -80,6 +81,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
             <option value="newest">{dictionary.sortNewest}</option>
             <option value="oldest">{dictionary.sortOldest}</option>
           </select>
+          <button className="ui-button" type="submit">{dictionary.apply}</button>
         </form>
       </section>
 

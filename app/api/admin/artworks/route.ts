@@ -11,9 +11,8 @@ export async function POST(request: Request) {
     return authError;
   }
 
-  const formData = await request.formData();
-
   try {
+    const formData = await request.formData();
     const artwork = await createArtwork(formData);
 
     revalidatePath("/");
