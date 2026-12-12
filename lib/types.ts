@@ -59,6 +59,11 @@ export type Dictionary = {
   saving: string;
   uploading: string;
   imageRequired: string;
+  rotateLeft: string;
+  rotateRight: string;
+  resetRotation: string;
+  rotationHelp: string;
+  rotationError: string;
   imageTooLarge: string;
   imageFormatError: string;
   imageInvalid: string;

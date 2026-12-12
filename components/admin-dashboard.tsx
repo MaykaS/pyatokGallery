@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { readAdminResponse, uploadArtworkImage } from "@/lib/admin-upload-client";
 import { IMAGE_ACCEPT } from "@/lib/image-upload-policy";
+import { rotateImage } from "@/lib/rotate-image";
 import { getAdminPreviewUrl } from "@/lib/storage-image";
 import type { ArtworkRow, Dictionary } from "@/lib/types";
 
@@ -70,13 +71,19 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
     setStatusMessage(t.saving);
     setIsSubmitting(true);
     try {
-      const file = formData.get("image");
+      const selectedFile = formData.get("image");
+      const file = selectedFile instanceof File && selectedFile.size > 0 ? selectedFile : null;
+      const rotation = Number(formData.get("rotation") ?? 0);
+      formData.delete("rotation");
       formData.delete("image");
-      if (file instanceof File && file.size > 0) {
-        const key = JSON.stringify([editingArtwork?.id, file.name, file.size, file.lastModified]);
+      if (file || (rotation !== 0 && editingArtwork)) {
+        const key = JSON.stringify([editingArtwork?.id, file?.name, file?.size, file?.lastModified, rotation]);
         if (pendingUpload.current?.key !== key) {
           setStatusMessage(t.uploading);
-          pendingUpload.current = { key, receipt: await uploadArtworkImage(file, editingArtwork?.id, t) };
+          const uploadFile = rotation !== 0
+            ? await rotateImage(file ?? editingArtwork!.image_url, rotation, t.rotationError)
+            : file!;
+          pendingUpload.current = { key, receipt: await uploadArtworkImage(uploadFile, editingArtwork?.id, t) };
         }
         formData.set("uploadReceipt", pendingUpload.current.receipt);
       } else if (!editingArtwork) {
@@ -152,6 +159,7 @@ export function AdminDashboard({ artworks, t }: AdminDashboardProps) {
         ) : null}
 
         <ArtworkEditorForm
+          key={editingArtworkId ?? "new-artwork"}
           defaultValues={formDefaults}
           formRef={formRef}
           isSubmitting={isSubmitting}
@@ -251,8 +259,24 @@ function ArtworkEditorForm({
   showCancel,
   t,
 }: ArtworkEditorFormProps) {
+  const [rotation, setRotation] = useState(0);
+  const [selectedImage, setSelectedImage] = useState<File | null>(null);
+  const [selectedPreview, setSelectedPreview] = useState("");
+  useEffect(() => {
+    return () => { if (selectedPreview) URL.revokeObjectURL(selectedPreview); };
+  }, [selectedPreview]);
+  const previewUrl = selectedImage ? selectedPreview : defaultValues.currentImageUrl;
+  function changeRotation(step: number) {
+    setRotation((current) => (current + step + 360) % 360);
+    onImageChange();
+  }
   return (
     <form
+      onReset={() => {
+        setRotation(0);
+        setSelectedImage(null);
+        setSelectedPreview("");
+      }}
       onSubmit={(event) => {
         event.preventDefault();
         void onSubmit(new FormData(event.currentTarget));
@@ -262,6 +286,7 @@ function ArtworkEditorForm({
       ref={formRef}
     >
       <fieldset disabled={isSubmitting} className="space-y-5">
+        <input type="hidden" name="rotation" value={rotation} />
         <div className="space-y-2">
           <label className="ui-label" htmlFor="image">
             {t.image}
@@ -273,18 +298,40 @@ function ArtworkEditorForm({
             type="file"
             accept={IMAGE_ACCEPT}
             required={!showCancel}
-            onChange={onImageChange}
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0] ?? null;
+              setSelectedImage(file);
+              setSelectedPreview(file ? URL.createObjectURL(file) : "");
+              setRotation(0);
+              onImageChange();
+            }}
           />
-          {defaultValues.currentImageUrl ? (
-            <div className="art-plate mt-4 max-w-xs">
+          {previewUrl ? (
+            <div className="art-plate mt-4 aspect-square max-w-xs overflow-hidden">
               <img
                 alt={defaultValues.title}
-                className="h-auto max-h-64 w-full object-contain"
+                className="h-full w-full object-contain"
                 decoding="async"
-                loading="lazy"
-                src={getAdminPreviewUrl(defaultValues.currentImageUrl)}
+                src={getAdminPreviewUrl(previewUrl)}
+                style={{ height: "100%", transform: `rotate(${rotation}deg)` }}
               />
             </div>
+          ) : null}
+          {previewUrl ? (
+            <>
+              <div className="flex flex-wrap gap-2">
+                <button className="ui-button ui-button-muted" type="button" onClick={() => changeRotation(-90)}>
+                  ↶ {t.rotateLeft}
+                </button>
+                <button className="ui-button ui-button-muted" type="button" onClick={() => changeRotation(90)}>
+                  ↷ {t.rotateRight}
+                </button>
+                <button className="ui-button ui-button-muted" type="button" disabled={rotation === 0} onClick={() => changeRotation(-rotation)}>
+                  {t.resetRotation}
+                </button>
+              </div>
+              <p className="text-sm text-[var(--muted-color)]">{t.rotationHelp}</p>
+            </>
           ) : null}
         </div>
 

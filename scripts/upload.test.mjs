@@ -88,7 +88,7 @@ function harness() {
     "next/headers": { cookies: async () => ({ get: () => null }) },
   };
   const globals = {
-    Buffer, File, FormData, URL, Uint8Array, AbortSignal, Error, TypeError,
+    Buffer, Blob, File, FormData, URL, Uint8Array, AbortSignal, Error, TypeError,
     Date: Clock, fetch: fetchMock,
     process: { env: { ADMIN_PASSWORD: "isolated-test-secret" } },
     console: { error: (...args) => warnings.push(args) },
@@ -240,7 +240,7 @@ test("previews use working originals instead of disabled transformations", () =>
 });
 
 // Extract the actual React event handler to test state restoration without a DOM.
-function submitHandler(h, fetchMock, editingArtwork = { id: "existing" }) {
+function submitHandler(h, fetchMock, editingArtwork = { id: "existing" }, overrides = {}) {
   const source = ts.createSourceFile("dashboard.tsx", readFileSync("components/admin-dashboard.tsx", "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   let handler;
   function visit(node) {
@@ -257,6 +257,7 @@ function submitHandler(h, fetchMock, editingArtwork = { id: "existing" }) {
     setIsSubmitting: (v) => { state.submitting = v; }, setEditingArtworkId() {},
     setArtworkItems: (update) => { state.items = update(state.items); },
     formRef: { current: { reset: () => { state.reset = true; } } },
+    ...overrides,
   });
   return { submit, state };
 }
@@ -287,3 +288,57 @@ test("UI retry reuses uploaded image and never sends file bytes to artwork endpo
   assert.equal(h.requests.filter((r) => r.method === "PUT").length, 1);
   assert.equal(state.reset, true); assert.equal(state.submitting, false);
 });
+
+test("rotating an existing image uploads the result and reuses it on save retry", async () => {
+  const h = harness(); let rotations = 0; let saves = 0;
+  const artwork = { id: "11111111-1111-4111-8111-111111111111", image_url: "https://storage.test/original.jpg" };
+  const { submit, state } = submitHandler(h, async (_url, options) => {
+    assert.equal(options.body.has("image"), false);
+    assert.equal(options.body.has("rotation"), false);
+    assert.ok(options.body.get("uploadReceipt"));
+    if (++saves === 1) throw new TypeError("Lost response");
+    return Response.json({ artwork });
+  }, artwork, {
+    rotateImage: async (source, angle) => {
+      assert.equal(source, artwork.image_url); assert.equal(angle, 90);
+      rotations++; return image();
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    const form = details(); form.set("rotation", "90"); await submit(form);
+  }
+  assert.equal(rotations, 1); assert.equal(saves, 2); assert.equal(state.reset, true);
+});
+
+test("rotation failure preserves the form and never saves metadata", async () => {
+  const { submit, state } = submitHandler(harness(), async () => { throw new Error("Must not save"); },
+    { id: "existing", image_url: "https://storage.test/original.jpg" },
+    { rotateImage: async () => { throw new Error("Could not rotate"); } });
+  const form = details(); form.set("rotation", "270"); await submit(form);
+  assert.equal(state.error, "Could not rotate"); assert.equal(state.reset, false); assert.equal(state.submitting, false);
+});
+
+for (const angle of [90, 180, 270]) {
+  test(`rotation by ${angle} exports full-resolution PNG with correct canvas dimensions`, async () => {
+    const h = harness(); let dimensions; let radians; let draw;
+    h.globals.document = { createElement: () => {
+      const canvas = {
+        width: 0, height: 0,
+        getContext: () => ({ translate() {}, rotate: (value) => { radians = value; }, drawImage: (...args) => { draw = args.slice(1); } }),
+        toBlob: (callback, type) => {
+          dimensions = [canvas.width, canvas.height];
+          assert.equal(type, "image/png");
+          callback(new Blob(["test-output"], { type }));
+        },
+      }; return canvas;
+    } };
+    h.globals.Image = class {
+      naturalWidth = 1200; naturalHeight = 800;
+      set src(_value) { queueMicrotask(() => this.onload()); }
+    };
+    const result = await h.load("lib/rotate-image.ts").rotateImage(image(100), angle, "Rotation failed");
+    assert.deepEqual(dimensions, angle === 180 ? [1200, 800] : [800, 1200]);
+    assert.equal(radians, angle * Math.PI / 180); assert.deepEqual(draw, [-600, -400]);
+    assert.equal(result.type, "image/png");
+  });
+}
